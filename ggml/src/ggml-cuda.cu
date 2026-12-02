@@ -4396,7 +4396,41 @@ static bool ggml_cuda_op_fused_softmax_small_gemm_f32(ggml_backend_cuda_context 
     return true;
 }
 
+static bool sqrtsp_check_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_SQRTSP_CHECK");
+        return env && atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+struct sqrtsp_pending_check {
+    bool active = false;
+    const ggml_cgraph * cgraph = nullptr;
+    int div_index = -1, n_rows = 0, n_used = 0;
+    const ggml_tensor * ids = nullptr;
+    const ggml_tensor * weights = nullptr;
+    std::unique_ptr<ggml_cuda_pool_alloc<float>>   w;
+    std::unique_ptr<ggml_cuda_pool_alloc<int32_t>> id;
+};
+
+static sqrtsp_pending_check & sqrtsp_pending() {
+    static sqrtsp_pending_check pc;
+    return pc;
+}
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst, const ggml_cgraph * cgraph, int & i) {
+    if (sqrtsp_check_enabled()) {
+        auto & pc = sqrtsp_pending();
+        if (pc.active && (pc.cgraph != cgraph || i > pc.div_index)) {
+            if (pc.cgraph == cgraph) {
+                ggml_cuda_topk_moe_sqrtsp_compare(ctx, pc.ids, pc.weights, pc.w->get(), pc.id->get(), pc.n_rows, pc.n_used, "");
+            }
+            pc.active = false;
+            pc.id.reset();
+            pc.w.reset();
+        }
+    }
 
 #if IK_PRINT_TIMING
     int64_t tim1 = ggml_time_us();
@@ -4655,7 +4689,17 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                     ggml_cuda_op_softplus(ctx, dst);
                     break;
                 case GGML_UNARY_OP_SQRT_SOFTPLUS:
-                    if (fusion && ggml_cuda_can_fuse_topk_moe_sqrtsp(cgraph, i)) {
+                    if (fusion && sqrtsp_check_enabled() && ggml_cuda_can_fuse_topk_moe_sqrtsp(cgraph, i)) {
+                        // debug: compute the fused result into scratch, run the unfused ops, compare after the DIV
+                        auto & pc = sqrtsp_pending();
+                        const int n_rows = ggml_nrows(dst), n_used = cgraph->nodes[i+4]->ne[0];
+                        pc.w.reset(new ggml_cuda_pool_alloc<float>(ctx.pool(), (size_t) n_rows*n_used));
+                        pc.id.reset(new ggml_cuda_pool_alloc<int32_t>(ctx.pool(), (size_t) n_rows*n_used));
+                        ggml_cuda_op_topk_moe_sqrtsp(ctx, dst, cgraph->nodes[i+2]->src[1], cgraph->nodes[i+4], cgraph->nodes[i+8], pc.w->get(), pc.id->get());
+                        pc.cgraph = cgraph; pc.div_index = i + 8; pc.ids = cgraph->nodes[i+4]; pc.weights = cgraph->nodes[i+8];
+                        pc.n_rows = n_rows; pc.n_used = n_used; pc.active = true;
+                        ggml_cuda_op_sqrt_softplus(ctx, dst);
+                    } else if (fusion && ggml_cuda_can_fuse_topk_moe_sqrtsp(cgraph, i)) {
                         ggml_cuda_op_topk_moe_sqrtsp(ctx, dst, cgraph->nodes[i+2]->src[1], cgraph->nodes[i+4], cgraph->nodes[i+8]);
                         i += 8;
                     } else {

@@ -14,4 +14,9 @@ void ggml_cuda_op_topk_moe_sqrtsp(ggml_backend_cuda_context & ctx,
                                   const ggml_tensor *         probs,
                                   const ggml_tensor *         bias,
                                   ggml_tensor *               ids,
-                                  ggml_tensor *               weights);
+                                  ggml_tensor *               weights,
+                                  float *                     weights_out = nullptr,
+                                  int32_t *                   ids_out = nullptr);
+
+void ggml_cuda_topk_moe_sqrtsp_compare(ggml_backend_cuda_context & ctx, const ggml_tensor * ids, const ggml_tensor * weights,
+        const float * w_new, const int32_t * id_new, int n_rows, int n_used, const char * tag);
