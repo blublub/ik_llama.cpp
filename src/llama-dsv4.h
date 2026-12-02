@@ -9,7 +9,7 @@ struct ggml_tensor;
 
 // Per-step capture is limited to the eight-row CSA/LID ring.
 // TODO: Expand to a larger number
-static constexpr int DSV4_PER_STEP_MAX_STATE_ROWS = 8;
+static constexpr int DSV4_PER_STEP_MAX_STATE_ROWS = 32; // was 8; 32 covers suffix/ngram n_max=31 (verify = n_max+1 rows)
 
 bool llama_prepare_dsv4_graph_inputs(llama_context & lctx, const llama_batch & batch, bool set_tensors, bool reserve_plan);
 void llama_reset_dsv4_state(llama_context * ctx, int32_t seq_id = -1);

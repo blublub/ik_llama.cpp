@@ -1441,6 +1441,32 @@ static bool dsv4_per_step_capture_group(
             return false;
         }
 
+        // Fast path: rows captured from the per-token graph rows with src_idx = 0..n-1 land in the same rows of the
+        // delta tensor, so a single copy per state tensor replaces one copy per verification row.
+        const size_t n_rows = plan.state_delta_src_idxs.size();
+        if (rows != nullptr && rows->type == delta->type &&
+            rows->nb[1] == ggml_row_size(rows->type, rows->ne[0]) && delta->nb[1] == rows->nb[1] &&
+            (uint64_t) n_rows <= (uint64_t) rows->ne[1] && (uint64_t) n_rows <= (uint64_t) delta->ne[1]) {
+            bool contiguous = true;
+            for (size_t row = 0; row < n_rows && contiguous; ++row) {
+                const int32_t dst_idx = plan.state_delta_dst_idxs[row];
+                contiguous = plan.state_delta_src_idxs[row] == (int32_t) row &&
+                             dst_idx >= 0 && (uint64_t) dst_idx < (uint64_t) state->ne[1];
+            }
+            if (contiguous) {
+                ggml_tensor src_view = *rows;
+                ggml_tensor dst_view = *delta;
+                src_view.ne[1] = dst_view.ne[1] = (int64_t) n_rows;
+                src_view.ne[2] = src_view.ne[3] = dst_view.ne[2] = dst_view.ne[3] = 1;
+                src_view.nb[2] = src_view.nb[3] = src_view.nb[1] * n_rows;
+                dst_view.nb[2] = dst_view.nb[3] = dst_view.nb[1] * n_rows;
+                src_view.view_src = dst_view.view_src = nullptr;
+                src_view.view_offs = dst_view.view_offs = 0;
+                ggml_backend_tensor_copy_async(rows_backend, backend, &src_view, &dst_view);
+                continue;
+            }
+        }
+
         for (size_t row = 0; row < plan.state_delta_src_idxs.size(); ++row) {
             const int32_t src_idx = plan.state_delta_src_idxs[row];
             const int32_t dst_idx = plan.state_delta_dst_idxs[row];
