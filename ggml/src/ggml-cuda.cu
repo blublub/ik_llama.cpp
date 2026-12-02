@@ -96,6 +96,8 @@
 
 #ifdef __linux__
 #include <sys/mman.h>
+#include <cerrno>
+#include <cstring>
 #endif
 
 #define IK_PRINT_TIMING 0
@@ -1818,7 +1820,11 @@ GGML_CALL static const char * ggml_backend_cuda_host_buffer_name(ggml_backend_bu
 #ifdef __linux__
 GGML_CALL static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     CUDA_CHECK(cudaHostUnregister(buffer->context));
-    munmap(buffer->context, buffer->size);
+    if (munmap(buffer->context, buffer->size) != 0) {
+        // 1 GiB hugetlb mapping (GGML_CUDA_HOST_MALLOC_HUGETLB): length must be a multiple of the page size
+        const size_t huge = size_t(1) << 30;
+        munmap(buffer->context, huge*((buffer->size + huge - 1)/huge));
+    }
 }
 
 static void * ggml_cuda_host_malloc(size_t size) {
@@ -1836,7 +1842,27 @@ static void * ggml_cuda_host_malloc(size_t size) {
         GGML_CUDA_LOG_INFO("GGML_CUDA_NO_PINNED=1 your_command_goes_here\n");
     }
 
-    void * ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void * ptr = MAP_FAILED;
+#if defined(MAP_HUGETLB) && defined(MAP_HUGE_SHIFT)
+    // GGML_CUDA_HOST_MALLOC_HUGETLB=1: back large pinned host buffers with 1 GiB hugetlb pages
+    // (pool: /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages). Falls back to normal pages.
+    if (size >= (size_t(1) << 30) && getenv("GGML_CUDA_HOST_MALLOC_HUGETLB") != nullptr) {
+        const size_t huge = size_t(1) << 30;
+        const size_t huge_size = huge*((size + huge - 1)/huge);
+        ptr = mmap(nullptr, huge_size, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | (30 << MAP_HUGE_SHIFT), -1, 0);
+        if (ptr != MAP_FAILED) {
+            GGML_CUDA_LOG_INFO("%s: %.2f GiB pinned host buffer on 1 GiB hugetlb pages\n", __func__, huge_size/1073741824.0);
+            size = huge_size;
+        } else {
+            GGML_CUDA_LOG_WARN("%s: 1 GiB hugetlb mmap of %.2f GiB failed (%s), using normal pages\n",
+                    __func__, huge_size/1073741824.0, strerror(errno));
+        }
+    }
+#endif
+    if (ptr == MAP_FAILED) {
+        ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
     if (ptr == MAP_FAILED) {
         GGML_CUDA_LOG_WARN("%s: mmap of %.2f MiB failed\n", __func__, size/1024.0/1024.0);
         return nullptr;
